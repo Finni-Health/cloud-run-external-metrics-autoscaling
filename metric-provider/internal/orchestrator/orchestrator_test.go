@@ -25,6 +25,7 @@ import (
 	pb "crema/metric-provider/proto"
 
 	kedav1alpha1 "github.com/kedacore/keda/v2/apis/keda/v1alpha1"
+	"github.com/kedacore/keda/v2/pkg/scalers"
 	"github.com/kedacore/keda/v2/pkg/scaling/cache"
 	"github.com/stretchr/testify/mock"
 	v2 "k8s.io/api/autoscaling/v2"
@@ -68,6 +69,16 @@ func (m *MockStateProvider) GetScaledObjectState(ctx context.Context, scaledObje
 	return args.Get(0).(scaling.ScaledObjectState), args.Error(1)
 }
 
+type lifecycleTestScaler struct {
+	scalers.Scaler
+	closeCount int
+}
+
+func (s *lifecycleTestScaler) Close(context.Context) error {
+	s.closeCount++
+	return nil
+}
+
 func TestOrchestrator_RefreshMetrics(t *testing.T) {
 	logger := logging.NewLogger()
 
@@ -109,7 +120,8 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 			&logger,
 		)
 
-		builders := []cache.ScalerBuilder{}
+		scaler := &lifecycleTestScaler{}
+		builders := []cache.ScalerBuilder{{Scaler: scaler}}
 		mockBuilderFactory.On("MakeBuilders", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(builders, nil)
 
 		scaledObjectState := &scaling.ScaledObjectState{
@@ -148,7 +160,11 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 				},
 			},
 		}
-		mockScalerClient.On("Scale", mock.Anything, expectedScaleRequest).Return(&pb.ScaleResponse{}, nil)
+		mockScalerClient.On("Scale", mock.Anything, expectedScaleRequest).Run(func(mock.Arguments) {
+			if scaler.closeCount != 1 {
+				t.Errorf("scaler closed %d times before submitting metrics, want 1", scaler.closeCount)
+			}
+		}).Return(&pb.ScaleResponse{}, nil)
 
 		orchestrator.RefreshMetrics(context.Background())
 
@@ -207,9 +223,10 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 
 		orchestrator := New(mockScalerClient, cremaConfig, mockBuilderFactory, mockStateProvider, &logger)
 
+		partialScaler := &lifecycleTestScaler{}
 		mockBuilderFactory.On("MakeBuilders", mock.Anything, mock.MatchedBy(func(so *kedav1alpha1.ScaledObject) bool {
 			return so.Name == failingScaleTargetRefName
-		}), mock.Anything, mock.Anything).Return([]cache.ScalerBuilder{}, errors.New("MakeBuilders error"))
+		}), mock.Anything, mock.Anything).Return([]cache.ScalerBuilder{{Scaler: partialScaler}}, errors.New("MakeBuilders error"))
 		builders := []cache.ScalerBuilder{}
 		mockBuilderFactory.On("MakeBuilders", mock.Anything, mock.MatchedBy(func(so *kedav1alpha1.ScaledObject) bool {
 			return so.Name == successfulScaleTargetRefName
@@ -254,6 +271,9 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 
 		orchestrator.RefreshMetrics(context.Background())
 
+		if partialScaler.closeCount != 1 {
+			t.Errorf("partially built scaler closed %d times, want 1", partialScaler.closeCount)
+		}
 		mockScalerClient.AssertExpectations(t)
 	})
 
@@ -296,6 +316,10 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 
 		orchestrator := New(mockScalerClient, cremaConfig, mockBuilderFactory, mockStateProvider, &logger)
 
+		failedScaler := &lifecycleTestScaler{}
+		mockBuilderFactory.On("MakeBuilders", mock.Anything, mock.MatchedBy(func(so *kedav1alpha1.ScaledObject) bool {
+			return so.Name == failingScaleTargetRefName
+		}), mock.Anything, mock.Anything).Return([]cache.ScalerBuilder{{Scaler: failedScaler}}, nil)
 		builders := []cache.ScalerBuilder{}
 		mockBuilderFactory.On("MakeBuilders", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(builders, nil)
 
@@ -345,6 +369,9 @@ func TestOrchestrator_RefreshMetrics(t *testing.T) {
 
 		orchestrator.RefreshMetrics(context.Background())
 
+		if failedScaler.closeCount != 1 {
+			t.Errorf("scaler closed %d times after metric collection failed, want 1", failedScaler.closeCount)
+		}
 		mockScalerClient.AssertExpectations(t)
 	})
 
