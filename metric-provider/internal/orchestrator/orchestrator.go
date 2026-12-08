@@ -75,25 +75,9 @@ func (o *Orchestrator) RefreshMetrics(ctx context.Context) error {
 	var scaledObjectMetrics []*pb.ScaledObjectMetrics
 
 	for _, kedaScaledObject := range kedaScaledObjects {
-		logger := o.logger.WithValues("scaleTargetName", kedaScaledObject.Spec.ScaleTargetRef.Name)
-		builders, err := o.builderFactory.MakeBuilders(ctx, &kedaScaledObject, triggerAuthentications /*asMetricSource=*/, true)
-
-		// Log errors here rather than returning as we may still be able to retrieve metrics and scale other scaled objects
-		if err != nil {
-			logger.Error(err, "Unable to refresh metrics")
-			continue
+		if metrics := o.collectMetrics(ctx, &kedaScaledObject, triggerAuthentications); metrics != nil {
+			scaledObjectMetrics = append(scaledObjectMetrics, metrics)
 		}
-
-		scaledObjectState, err := o.stateProvider.GetScaledObjectState(ctx, &kedaScaledObject, builders)
-		if err != nil {
-			o.logger.Error(err, "Unable to refresh metrics")
-			continue
-		}
-
-		scaledObjectMetrics = append(scaledObjectMetrics, &pb.ScaledObjectMetrics{
-			ScaledObject: scaling.ToPbScaledObject(kedaScaledObject.Spec),
-			Metrics:      toMetrics(scaledObjectState),
-		})
 	}
 
 	if len(scaledObjectMetrics) > 0 {
@@ -111,6 +95,41 @@ func (o *Orchestrator) RefreshMetrics(ctx context.Context) error {
 		o.logger.Info("No objects to scale; skipping scale request")
 	}
 	return nil
+}
+
+func (o *Orchestrator) collectMetrics(
+	ctx context.Context,
+	scaledObject *kedav1alpha1.ScaledObject,
+	triggerAuthentications []api.TriggerAuthentication,
+) *pb.ScaledObjectMetrics {
+	logger := o.logger.WithValues("scaleTargetName", scaledObject.Spec.ScaleTargetRef.Name)
+	builders, err := o.builderFactory.MakeBuilders(ctx, scaledObject, triggerAuthentications /*asMetricSource=*/, true)
+	defer func() {
+		for _, builder := range builders {
+			if builder.Scaler == nil {
+				continue
+			}
+			if closeErr := builder.Scaler.Close(ctx); closeErr != nil {
+				logger.Error(closeErr, "Failed to close scaler", "scaler", builder.ScalerConfig.TriggerType)
+			}
+		}
+	}()
+
+	if err != nil {
+		logger.Error(err, "Unable to refresh metrics")
+		return nil
+	}
+
+	scaledObjectState, err := o.stateProvider.GetScaledObjectState(ctx, scaledObject, builders)
+	if err != nil {
+		logger.Error(err, "Unable to refresh metrics")
+		return nil
+	}
+
+	return &pb.ScaledObjectMetrics{
+		ScaledObject: scaling.ToPbScaledObject(scaledObject.Spec),
+		Metrics:      toMetrics(scaledObjectState),
+	}
 }
 
 func toMetrics(scaledObjectState scaling.ScaledObjectState) []*pb.Metric {

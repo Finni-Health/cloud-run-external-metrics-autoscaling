@@ -7,6 +7,7 @@ package githubrunner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,14 +35,15 @@ const (
 var reservedLabels = []string{"self-hosted", "linux", "x64"}
 
 type githubRunnerScaler struct {
-	metricType    v2.MetricTargetType
-	metadata      *githubRunnerMetadata
-	httpClient    *http.Client
-	logger        logr.Logger
-	etags         map[string]string
-	previousRepos []string
-	previousWfrs  map[string]map[string]*WorkflowRuns
-	previousJobs  map[string][]Job
+	metricType           v2.MetricTargetType
+	metadata             *githubRunnerMetadata
+	httpClient           *http.Client
+	closeIdleConnections func()
+	logger               logr.Logger
+	etags                map[string]string
+	previousRepos        []string
+	previousWfrs         map[string]map[string]*WorkflowRuns
+	previousJobs         map[string][]Job
 }
 
 type githubRunnerMetadata struct {
@@ -71,6 +73,8 @@ type Repo = scalers.Repo
 // NewGitHubRunnerScaler creates a new GitHub Runner Scaler
 func NewGitHubRunnerScaler(config *scalersconfig.ScalerConfig) (scalers.Scaler, error) {
 	httpClient := kedautil.CreateHTTPClient(config.GlobalHTTPTimeout, false)
+	// Keep cleanup tied to the owned transport. The GitHub App wrapper does not forward it.
+	closeIdleConnections := httpClient.CloseIdleConnections
 
 	metricType, err := scalers.GetMetricTargetType(config)
 	if err != nil {
@@ -83,13 +87,12 @@ func NewGitHubRunnerScaler(config *scalersconfig.ScalerConfig) (scalers.Scaler, 
 	}
 
 	if meta.ApplicationID != 0 && meta.InstallationID != 0 && meta.ApplicationKey != "" {
-		httpTrans := kedautil.CreateHTTPTransport(false)
-		hc, err := gha.New(httpTrans, meta.ApplicationID, meta.InstallationID, []byte(meta.ApplicationKey))
+		appTransport, err := gha.New(httpClient.Transport, meta.ApplicationID, meta.InstallationID, []byte(meta.ApplicationKey))
 		if err != nil {
 			return nil, fmt.Errorf("error creating GitHub App client: %w, \n appID: %d, instID: %d", err, meta.ApplicationID, meta.InstallationID)
 		}
-		hc.BaseURL = meta.GithubAPIURL
-		httpClient = &http.Client{Transport: hc}
+		appTransport.BaseURL = meta.GithubAPIURL
+		httpClient = &http.Client{Transport: appTransport, Timeout: httpClient.Timeout}
 	}
 
 	etags := make(map[string]string)
@@ -98,14 +101,15 @@ func NewGitHubRunnerScaler(config *scalersconfig.ScalerConfig) (scalers.Scaler, 
 	previousWfrs := make(map[string]map[string]*WorkflowRuns)
 
 	return &githubRunnerScaler{
-		metricType:    metricType,
-		metadata:      meta,
-		httpClient:    httpClient,
-		logger:        scalers.InitializeLogger(config, "github_runner_scaler"),
-		etags:         etags,
-		previousRepos: previousRepos,
-		previousJobs:  previousJobs,
-		previousWfrs:  previousWfrs,
+		metricType:           metricType,
+		metadata:             meta,
+		httpClient:           httpClient,
+		closeIdleConnections: closeIdleConnections,
+		logger:               scalers.InitializeLogger(config, "github_runner_scaler"),
+		etags:                etags,
+		previousRepos:        previousRepos,
+		previousJobs:         previousJobs,
+		previousWfrs:         previousWfrs,
 	}, nil
 }
 
@@ -224,14 +228,19 @@ func (s *githubRunnerScaler) getGithubRequest(ctx context.Context, url string, m
 
 	r, err := httpClient.Do(req)
 	if err != nil {
+		// ghinstallation leaves a rejected token exchange response open for inspection.
+		var appError *gha.HTTPError
+		if errors.As(err, &appError) && appError.Response != nil {
+			_ = appError.Response.Body.Close()
+		}
 		return []byte{}, -1, err
 	}
+	defer r.Body.Close()
 
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
 		return []byte{}, -1, err
 	}
-	_ = r.Body.Close()
 
 	if r.StatusCode != 200 {
 		if r.StatusCode == 304 && s.metadata.EnableEtags {
@@ -441,8 +450,6 @@ func (s *githubRunnerScaler) GetMetricSpecForScaling(_ context.Context) []v2.Met
 }
 
 func (s *githubRunnerScaler) Close(_ context.Context) error {
-	if s.httpClient != nil {
-		s.httpClient.CloseIdleConnections()
-	}
+	s.closeIdleConnections()
 	return nil
 }

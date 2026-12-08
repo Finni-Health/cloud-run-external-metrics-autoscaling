@@ -20,6 +20,7 @@ package com.google.cloud.run.crema;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 
+import com.google.api.gax.rpc.ApiException;
 import com.google.cloud.run.crema.clients.CloudRunClientWrapper;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
@@ -210,7 +211,7 @@ public class Scaler {
               newInstanceCount,
               workloadInfo.projectId(),
               workloadInfo.location());
-        } catch (ExecutionException | InterruptedException e) {
+        } catch (ExecutionException | InterruptedException | ApiException e) {
           logger.atWarning().withCause(e).log(
               "Failed to update min instances for %s", workloadInfo.name());
           throw new IOException(e);
@@ -228,18 +229,22 @@ public class Scaler {
               newInstanceCount,
               workloadInfo.projectId(),
               workloadInfo.location());
-        } catch (UnsupportedOperationException e) {
+        } catch (UnsupportedOperationException | ApiException e) {
           throw new IOException(e);
         }
         logger.atInfo().log(
             "Sent update request for service %s to set instances to %d.",
             workloadInfo.name(), newInstanceCount);
       } else {
-        cloudRunClientWrapper.updateWorkerPoolManualInstances(
-            workloadInfo.name(),
-            newInstanceCount,
-            workloadInfo.projectId(),
-            workloadInfo.location());
+        try {
+          cloudRunClientWrapper.updateWorkerPoolManualInstances(
+              workloadInfo.name(),
+              newInstanceCount,
+              workloadInfo.projectId(),
+              workloadInfo.location());
+        } catch (ApiException e) {
+          throw new IOException(e);
+        }
         logger.atInfo().log(
             "Sent update request for workerpool %s to set instances to %d.",
             workloadInfo.name(), newInstanceCount);

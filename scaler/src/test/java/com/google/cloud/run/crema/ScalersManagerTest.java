@@ -18,9 +18,12 @@
 package com.google.cloud.run.crema;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.api.gax.rpc.ResourceExhaustedException;
 import com.google.cloud.run.crema.clients.CloudMonitoringClientWrapper;
 import com.google.cloud.run.crema.clients.CloudRunClientWrapper;
 import java.io.IOException;
@@ -75,5 +78,47 @@ public class ScalersManagerTest {
     assertThat(result.getStatus()).isEqualTo(ScalingStatus.SUCCEEDED);
     assertThat(result.getScaleTargetName())
         .isEqualTo("projects/test-project/locations/test-location/services/test-service");
+  }
+
+  @Test
+  public void scale_workerPoolQuotaFailure_keepsOtherTargetAndNamesFailedTarget()
+      throws IOException, ExecutionException, InterruptedException {
+    String targetPrefix = "projects/test-project/locations/test-location/workerpools/";
+    String limitedTarget = targetPrefix + "limited";
+    String healthyTarget = targetPrefix + "healthy";
+    doThrow(mock(ResourceExhaustedException.class))
+        .when(mockCloudRunClientWrapper)
+        .updateWorkerPoolManualInstances("limited", 1, "test-project", "test-location");
+
+    ScalersManager scalersManager =
+        new ScalersManager(mockCloudRunClientWrapper, mockCloudMonitoringClientWrapper);
+    List<ScalingResult> results =
+        scalersManager.scale(List.of(workerPoolDemand(limitedTarget), workerPoolDemand(healthyTarget)));
+
+    assertThat(results)
+        .containsExactly(
+            ScalingResult.newBuilder()
+                .setScaleTargetName(limitedTarget)
+                .setStatus(ScalingStatus.FAILED)
+                .build(),
+            ScalingResult.newBuilder()
+                .setScaleTargetName(healthyTarget)
+                .setStatus(ScalingStatus.SUCCEEDED)
+                .build())
+        .inOrder();
+    verify(mockCloudRunClientWrapper)
+        .updateWorkerPoolManualInstances("healthy", 1, "test-project", "test-location");
+  }
+
+  private static ScaledObjectMetrics workerPoolDemand(String name) {
+    return ScaledObjectMetrics.newBuilder()
+        .setScaledObject(
+            ScaledObject.newBuilder()
+                .setScaleTargetRef(ScaleTargetRef.newBuilder().setName(name))
+                .setAdvanced(
+                    Advanced.newBuilder()
+                        .setScalerConfig(Advanced.ScalerConfig.newBuilder().setMaxInstances(10))))
+        .addMetrics(Metric.newBuilder().setValue(1).setTargetAverageValue(1))
+        .build();
   }
 }
